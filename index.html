@@ -606,9 +606,11 @@ const qs = new URLSearchParams(location.search);
 const IS_LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 const TEST_SIGNAL = IS_LOCAL ? qs.get('sig') : null;
 const SIGNAL_URL = TEST_SIGNAL || 'wss://0.peerjs.com:443/peerjs?key=peerjs';
+// Solo STUN: i server TURN gratuiti (PeerJS, Open Relay) non rispondono più (verificato a dicembre 2026).
+// Il video passa direttamente sul Wi‑Fi di casa, quindi non servono.
 const ICE_SERVERS = TEST_SIGNAL ? [] : [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 const BASE_URL = location.origin + location.pathname;
 
@@ -972,17 +974,18 @@ class Signal {
   }
 }
 
-// Il server PeerJS pubblico accetta solo messaggi nel formato della libreria ufficiale
-// (verificato: sdp come oggetto {type, sdp}, più "type" e "connectionId"; i campi in più vengono inoltrati).
+// Il server PeerJS pubblico accetta solo messaggi nel formato esatto della libreria ufficiale:
+// sdp come oggetto {type, sdp} con SDP valido, più "type" e "connectionId" (ed eventualmente "metadata").
+// Da dicembre 2026 un campo in più (es. "raw" o "sid") fa chiudere la connessione al server (codice 1008).
 // I messaggi LEAVE con destinatario non vengono inoltrati: per salutarsi si usa il canale diretto ("bye").
 const sigMsg = {
   offer: (sid, sdp) => ({ sdp: { type: 'offer', sdp }, type: 'media', connectionId: sid }),
-  answer: (sid, sdp, raw) => ({ sdp: { type: 'answer', sdp }, type: 'media', connectionId: sid, raw }),
+  answer: (sid, sdp) => ({ sdp: { type: 'answer', sdp }, type: 'media', connectionId: sid }),
   cand: (sid, candidate) => ({ candidate, type: 'media', connectionId: sid }),
 };
 const readSdp = p => (p && p.sdp && typeof p.sdp === 'object') ? p.sdp.sdp : null;
 
-// Fa partire subito il video a bitrate alto (rete di casa) — aggiunto alla risposta inviata all'iPhone
+// Fa partire subito il video a bitrate alto (rete di casa): l'iPhone lo applica alla risposta che riceve dal PC
 function boostBitrate(sdp) {
   try {
     const lines = sdp.split('\r\n');
@@ -1308,7 +1311,7 @@ function startReceiver(code) {
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
       if (st.pc !== pc) return;
-      sig.send('ANSWER', msg.src, sigMsg.answer(sid, boostBitrate(pc.localDescription.sdp), pc.localDescription.sdp));
+      sig.send('ANSWER', msg.src, sigMsg.answer(sid, pc.localDescription.sdp));
     } catch (e) {
       console.error('Offerta non valida', e);
       if (st.pc === pc) teardown();
@@ -1780,10 +1783,14 @@ function startPhone(code) {
   async function applyAnswer(p) {
     const pc = conn.pc;
     const sdp = readSdp(p);
-    try { await pc.setRemoteDescription({ type: 'answer', sdp }); }
+    if (!sdp) return;
+    // Bitrate alto da subito: la modifica si fa qui sull'iPhone, così il messaggio resta nel formato standard
+    const boosted = boostBitrate(sdp);
+    try { await pc.setRemoteDescription({ type: 'answer', sdp: boosted }); }
     catch (e) {
-      if (p.raw && p.raw !== sdp) {
-        try { await pc.setRemoteDescription({ type: 'answer', sdp: p.raw }); }
+      if (conn.pc !== pc) return;
+      if (boosted !== sdp) {
+        try { await pc.setRemoteDescription({ type: 'answer', sdp }); }
         catch (e2) { console.error(e2); retryLater(3000, 'Errore di collegamento. Riprovo…'); return; }
       } else { console.error(e); retryLater(3000, 'Errore di collegamento. Riprovo…'); return; }
     }
